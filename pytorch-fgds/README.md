@@ -225,19 +225,22 @@ correctness, not the pure GPU-direct performance path (see the benchmarks below)
 
 ## Benchmarks
 
-The `benchmark/` directory compares different I/O paths (default test file size: 10 GiB):
+The `benchmark/` directory compares different I/O paths. The `bench_*_pytorch.py`
+scripts default to a 10 GiB test file; `bench_checkpoint_io.py` defaults to a
+2 GiB logical payload.
 
 | Script | I/O path | Notes |
 | --- | --- | --- |
 | `bench_fgds_pytorch.py` | `torch.cuda.fgds` | one write + one read per round |
 | `bench_gds_pytorch.py` | `torch.cuda.gds` (`cuFile`) | one write + one read per round |
 | `bench_posix_pytorch.py` | `torch.save` / `torch.load` (buffered) and POSIX `writev` / `readv` with `O_DIRECT` | two paths |
+| `bench_checkpoint_io.py` | FGDS GPU-direct vs pageable CPU staging (`O_DIRECT`) vs `torch.save` / `torch.load` | checkpoint data-plane comparison |
 
-All three scripts verify round-trip correctness; `bench_posix_pytorch.py` checks both of its
-paths.
+All three `bench_*_pytorch.py` scripts verify round-trip correctness;
+`bench_posix_pytorch.py` checks both of its paths.
 
-Each script prints per-round and average latency/bandwidth. Run one or more benchmarks
-(arguments: `GPU_ID` and `NUM_ROUNDS`):
+The three `bench_*_pytorch.py` scripts print per-round and average latency/bandwidth.
+Run one or more benchmarks (arguments: `GPU_ID` and `NUM_ROUNDS`):
 
 ```bash
 cd pytorch-fgds/benchmark 
@@ -248,6 +251,77 @@ python3 bench_posix_pytorch.py 0 3
 # or run all of them (with a 3-second sleep between scripts)
 ./run_all_io_tests.sh 0 3
 ```
+
+### Checkpoint I/O comparison (`bench_checkpoint_io.py`)
+
+`bench_checkpoint_io.py` is a separate checkpoint-focused benchmark that compares
+three ways of writing and reading a single contiguous payload (default 2 GiB):
+
+- **fgds** — `torch.cuda.fgds` GPU-direct, **steady** state: the file and buffer
+  registration are set up once and reused across rounds.
+- **posix** — hand-written `O_DIRECT`: GPU -> **pageable** (non-pinned) host
+  buffer -> `pwritev`, and the reverse on read, **steady** state. The pageable
+  staging matches the POSIX path in `scripts/micro.py`.
+- **torch** — `torch.save` / `torch.load`, always **cold**: every call re-opens,
+  re-serializes (ZIP/pickle), and `torch.load` allocates a fresh tensor.
+
+It uses its own flags instead of `GPU_ID NUM_ROUNDS`:
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--path` | `/data/ckpt_bench` | File prefix; creates `.fgds`, `.cpu` and `.torch` files |
+| `--size-mb` | `2048` | Logical payload size in MiB (multiple of 64 KiB) |
+| `--mode` | `both` | `write`, `read`, or `both` |
+| `--baseline` | `torch,posix` | Baselines to run (choices: `torch`, `posix`) |
+| `--rounds` / `--warmup` | `3` / `1` | Formal / warmup rounds |
+| `--chunk-mb` | `64` | POSIX staging chunk size |
+| `--evict-cache` | `always` | Evict page cache before each read |
+| `--json` | off | Export structured results to a file |
+
+Run with all defaults (fgds + posix + torch):
+
+```bash
+python3 pytorch-fgds/benchmark/bench_checkpoint_io.py
+```
+
+Compare only FGDS vs POSIX:
+
+```bash
+python3 pytorch-fgds/benchmark/bench_checkpoint_io.py --baseline posix
+```
+
+Export JSON for a 4 GiB payload:
+
+```bash
+python3 pytorch-fgds/benchmark/bench_checkpoint_io.py \
+    --path /data/ckpt_bench_4g --size-mb 4096 \
+    --json /tmp/ckpt_bench_4g.json
+```
+
+The output has two sections:
+
+- `Results` — `median` / `min` / `max` / `stdev` latency (ms) and bandwidth (GiB/s)
+  for each path and direction (`stdev` is the sample standard deviation across rounds).
+- `Comparison` — `vs_torch` and/or `vs_posix` speedups, plus a round-trip
+  (write + read) speedup. There is no PASS/FAIL verdict.
+
+Correctness is still checked: `fgds`/`posix` compare file SHA-256 against the
+source, and reads are compared with `tensor_equal`; `torch` compares the loaded
+payload with `tensor_equal`. The script does **not** run disk/FGDS/environment
+preflight checks, so ensure the prerequisites above, free GPU memory and free
+disk space yourself (roughly `2 × size` GPU and `3 × size` disk).
+
+Interpretation caveats:
+
+- The payload is a single contiguous `uint8` tensor, so this measures the
+  checkpoint **data plane**, not a full multi-tensor checkpoint.
+- `torch` includes serialization and a ZIP/pickle container, and its load
+  allocates a new tensor, so `vs_torch` is an application-level comparison
+  rather than pure I/O.
+- `torch` is inherently cold while `fgds`/`posix` are steady, so `vs_torch`
+  mixes registration scopes; `vs_posix` is steady-vs-steady.
+- `posix` uses pageable host buffers, so `vs_posix` compares against a naive
+  single-thread POSIX staging path, not the most optimized POSIX setup.
 
 ## Testing
 
